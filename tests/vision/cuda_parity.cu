@@ -215,18 +215,19 @@ void test_layernorm() {
     cudaFree(dxb); cudaFree(dyb); cudaFree(d1); cudaFree(dy); cudaFree(dx); cudaFree(dw); cudaFree(db);
 }
 
-void test_embed_rope_qkv() {
-    std::printf("embed finish, rope table, qkv epilogue\n");
+void test_embed_rope_qkv(int E, int D, int DP) {   // a tower of width E, heads of D padded to DP
+    const int P = D / 2;   // rotated pairs a head
+    std::printf("embed finish, rope table, qkv epilogue (width %d, heads of %d)\n", E, D);
     for (auto grid : {std::pair<int, int>{8, 6}, {48, 48}, {30, 40}}) {
         const int gx = grid.first, gy = grid.second, n = gx * gy;
         std::vector<float> pos = randn(48 * 48 * (size_t) E, 1.f), bias = randn(E, 1.f), x0 = randn((size_t) n * E, 1.f);
         float *dp = dev(pos), *db = dev(bias), *dx = dev(x0);
-        launch_embed_finish(dx, db, dp, n, gx, gy, 0);
-        float* tab = dev_empty<float>((size_t) n * 72);
-        launch_rope_table(tab, n, gx, 0);
+        launch_embed_finish(dx, db, dp, n, gx, gy, E, 0);
+        float* tab = dev_empty<float>((size_t) n * 2 * P);
+        launch_rope_table(tab, n, gx, D, 0);
         CHECK(cudaDeviceSynchronize());
         const auto x = host(dx, (size_t) n * E);
-        const auto tb = host(tab, (size_t) n * 72);
+        const auto tb = host(tab, (size_t) n * 2 * P);
         std::vector<double> got, ref, gt, rt;
         auto taps = [&](int out_n, int i, int& i0, int& i1, double& d) {
             float sf = (float) out_n / 48;
@@ -251,38 +252,38 @@ void test_embed_rope_qkv() {
                 got.push_back(x[(size_t) t * E + c]);
             }
             float th = (float) py;
-            for (int j = 0; j < 36; ++j) {
-                if (j == 18) th = (float) px;
+            for (int j = 0; j < P; ++j) {
+                if (j == P / 2) th = (float) px;
                 rt.push_back(std::cos((double) th)); rt.push_back(std::sin((double) th));
-                gt.push_back(tb[((size_t) t * 36 + j) * 2]); gt.push_back(tb[((size_t) t * 36 + j) * 2 + 1]);
-                th *= std::pow(10000.0f, -2.0f / 36);
+                gt.push_back(tb[((size_t) t * P + j) * 2]); gt.push_back(tb[((size_t) t * P + j) * 2 + 1]);
+                th *= std::pow(10000.0f, -2.0f / P);
             }
         }
         char name[64];
-        std::snprintf(name, sizeof name, "embed %dx%d", gx, gy);
+        std::snprintf(name, sizeof name, "embed %d %dx%d", E, gx, gy);
         verdict(name, rel_l2(got, ref), 1e-6);
-        std::snprintf(name, sizeof name, "rope table %dx%d", gx, gy);
+        std::snprintf(name, sizeof name, "rope table %d %dx%d", D, gx, gy);
         verdict(name, rel_l2(gt, rt), 1e-6);
         // qkv epilogue
         std::vector<float> gm = randn((size_t) n * 3 * E, 1.f), bq = randn(3 * E, 0.3f);
         float *dg = dev(gm), *dbq = dev(bq);
         __half *q = dev_empty<__half>((size_t) H * n * DP), *k = dev_empty<__half>((size_t) H * n * DP), *v = dev_empty<__half>((size_t) H * n * DP);
-        launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, 0);
+        launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, E, 0);
         CHECK(cudaDeviceSynchronize());
         const auto qh = host(q, (size_t) H * n * DP), kh = host(k, (size_t) H * n * DP), vh = host(v, (size_t) H * n * DP);
         std::vector<double> g2, r2;
         bool pad_zero = true;
         for (int t = 0; t < n; t += std::max(1, n / 20))
             for (int h = 0; h < H; ++h) {
-                for (int d = 72; d < 80; ++d) pad_zero &= __half2float(qh[((size_t) h * n + t) * DP + d]) == 0.f && __half2float(vh[((size_t) h * n + t) * DP + d]) == 0.f;
-                for (int j = 0; j < 36; ++j) {
-                    const double c = tb[((size_t) t * 36 + j) * 2], s = tb[((size_t) t * 36 + j) * 2 + 1];
+                for (int d = D; d < DP; ++d) pad_zero &= __half2float(qh[((size_t) h * n + t) * DP + d]) == 0.f && __half2float(vh[((size_t) h * n + t) * DP + d]) == 0.f;
+                for (int j = 0; j < P; ++j) {
+                    const double c = tb[((size_t) t * P + j) * 2], s = tb[((size_t) t * P + j) * 2 + 1];
                     for (int part = 0; part < 2; ++part) {
                         const int base = part * E + h * D;
-                        const double a = gm[(size_t) t * 3 * E + base + j] + bq[base + j], b = gm[(size_t) t * 3 * E + base + j + 36] + bq[base + j + 36];
+                        const double a = gm[(size_t) t * 3 * E + base + j] + bq[base + j], b = gm[(size_t) t * 3 * E + base + j + P] + bq[base + j + P];
                         const auto& hv = part == 0 ? qh : kh;
                         r2.push_back(a * c - b * s); g2.push_back(__half2float(hv[((size_t) h * n + t) * DP + j]));
-                        r2.push_back(a * s + b * c); g2.push_back(__half2float(hv[((size_t) h * n + t) * DP + j + 36]));
+                        r2.push_back(a * s + b * c); g2.push_back(__half2float(hv[((size_t) h * n + t) * DP + j + P]));
                     }
                 }
                 for (int d = 0; d < D; ++d) {
@@ -290,11 +291,11 @@ void test_embed_rope_qkv() {
                     g2.push_back(__half2float(vh[((size_t) h * n + t) * DP + d]));
                 }
             }
-        std::snprintf(name, sizeof name, "qkv epilogue %dx%d", gx, gy);
+        std::snprintf(name, sizeof name, "qkv epilogue %d %dx%d", E, gx, gy);
         verdict(name, rel_l2(g2, r2), 1e-3);
         if (!pad_zero) { std::printf("  padding columns not zero  FAIL\n"); ++g_fail; }
-        if (gx == 48) {
-            const double ms = time_ms([&] { launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, 0); });
+        if (gx == 48 && E == 1152) {
+            const double ms = time_ms([&] { launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, E, 0); });
             std::printf("  bench qkv epilogue n=%d %9.1f us/call  %6.0f GB/s\n", n, ms * 1e3, (double) n * 3 * E * (4 + 2) / 1e9 / (ms * 1e-3));
         }
         cudaFree(dp); cudaFree(db); cudaFree(dx); cudaFree(tab); cudaFree(dg); cudaFree(dbq); cudaFree(q); cudaFree(k); cudaFree(v);
@@ -496,7 +497,8 @@ int run_video(const char* model, const char* clip) {
 int main(int argc, char** argv) {
     if (argc >= 2 && !std::strcmp(argv[1], "kernels")) {
         test_layernorm();
-        test_embed_rope_qkv();
+        test_embed_rope_qkv(E, D, DP);
+        test_embed_rope_qkv(1024, 64, 64);   // Qwen3.5-4B's tower
         test_elementwise();
         test_attention();
     } else if (argc >= 4 && !std::strcmp(argv[1], "encoder")) {

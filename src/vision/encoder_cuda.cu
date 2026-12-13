@@ -263,6 +263,9 @@ struct CudaEncoder::Impl {
             e = "unexpected projector hyper-parameters";
             return false;
         }
+        if (!cls && !pool && h.embd == 1024 && h.ffn == 4096 && m.projector() != "hy_v4_flash") {
+            E = 1024; F = 4096; D = 64; DP = 64;   // Qwen3.5-4B's Qwen3-VL tower: 16 heads of 64, the 1152-wide one's layout
+        }
         if (cls) {
             E = 1024; F = 4096; D = 64; DP = 64; patch = 20; PV = 3 * 20 * 20;
             for (int c = 0; c < 3; ++c) {
@@ -733,8 +736,8 @@ struct CudaEncoder::Impl {
         CK(cudaMemcpyAsync(in, patches.data(), patches.size() * 4, cudaMemcpyHostToDevice, stream));
         if (!gemm_f32(in, pair ? wpatch2 : wpatch, x, n, E, pair ? 1536 : 768)) return false;
         if (hy4) launch_embed_finish_interp(x, bpatch, pos, n, gx, gy, edge, stream);
-        else launch_embed_finish(x, bpatch, pos, n, gx, gy, stream);
-        if (!hy4) launch_rope_table(rope, n, gx, stream);
+        else launch_embed_finish(x, bpatch, pos, n, gx, gy, E, stream);
+        if (!hy4) launch_rope_table(rope, n, gx, D, stream);
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
         for (int l = 0; l < layers; ++l) {
@@ -742,7 +745,7 @@ struct CudaEncoder::Impl {
             launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
             if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
             if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream);
-            else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream);
+            else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, E, stream);
             launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
             if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
             launch_bias_residual(x, g, y.bo, n, E, stream);

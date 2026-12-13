@@ -13,16 +13,18 @@
 
 namespace basalt::vision {
 
-/// x[t] += patch bias + bilinear position embedding (48x48 table) for the patch at merge-order row t.
-void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, cudaStream_t s);
-/// tab[t][j] = (cos, sin) of the rotation of pair j (0..35) for merge-order row t.
-void launch_rope_table(float* tab, int n, int gx, cudaStream_t s);
+/// x[t] += patch bias + bilinear position embedding (48x48 table) for the patch at merge-order row t; rows of `width`
+/// (1152, or 1024 for Qwen3.5-4B's tower).
+void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, int width, cudaStream_t s);
+/// tab[t][j] = (cos, sin) of the rotation of pair j (0 .. head_dim / 2 - 1) for merge-order row t; head_dim 72 or 64.
+void launch_rope_table(float* tab, int n, int gx, int head_dim, cudaStream_t s);
 /// y[t] = (x[t] - mean) / sqrt(var + eps) * w + b, as bf16; rows of `cols` (1152 or 1024).
 void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloat16* y, int n, int cols, float eps,
                       cudaStream_t s);
-/// g [n][3456] + bias, rotary on q and k, split into the fp16 head-major q, k, v.
+/// g [n][3 * width] + bias, rotary on q and k, split into the fp16 head-major q, k, v: width 1152 (heads of 72 padded to
+/// 80) or 1024 (heads of 64).
 void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
-                         cudaStream_t s);
+                         int width, cudaStream_t s);
 /// Full attention of the queries [q_begin, q_end) over all n tokens, 16 heads of `head_dim` (72 or 64): out
 /// [q_end - q_begin][16 * head_dim] bf16 (head h at columns h * head_dim).
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,

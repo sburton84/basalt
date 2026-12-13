@@ -35,6 +35,7 @@ __device__ __forceinline__ void patch_pos(int t, int gx, int& py, int& px) {
     px = (g % per) * 2 + (r & 1);
 }
 
+template <int EW>
 __global__ void embed_finish_k(float* x, const float* bias, const float* pos, int gx, int gy) {
     const int t = blockIdx.x, S = 48;
     int py, px, x0, x1, y0, y1;
@@ -42,27 +43,31 @@ __global__ void embed_finish_k(float* x, const float* bias, const float* pos, in
     patch_pos(t, gx, py, px);
     axis_taps(gx, px, x0, x1, dx);
     axis_taps(gy, py, y0, y1, dy);
-    for (int c = threadIdx.x; c < E; c += blockDim.x) {
-        const float a = pos[((size_t) y0 * S + x0) * E + c], b = pos[((size_t) y0 * S + x1) * E + c],
-                    cc = pos[((size_t) y1 * S + x0) * E + c], d = pos[((size_t) y1 * S + x1) * E + c];
+    for (int c = threadIdx.x; c < EW; c += blockDim.x) {
+        const float a = pos[((size_t) y0 * S + x0) * EW + c], b = pos[((size_t) y0 * S + x1) * EW + c],
+                    cc = pos[((size_t) y1 * S + x0) * EW + c], d = pos[((size_t) y1 * S + x1) * EW + c];
         const float pe = a * (1 - dx) * (1 - dy) + b * dx * (1 - dy) + cc * (1 - dx) * dy + d * dx * dy;
-        x[(size_t) t * E + c] += bias[c] + pe;
+        x[(size_t) t * EW + c] += bias[c] + pe;
     }
 }
 
+// HD / 2 rotated pairs a head: the first HD / 4 turn with the patch row, the rest with its column (the reference's
+// rotary of dim HD / 2, frequencies 10000^(-2j / (HD / 2)))
+template <int HD>
 __global__ void rope_table_k(float* tab, int n, int gx) {
+    constexpr int PAIRS = HD / 2, HALF = HD / 4;
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
     int py, px;
     patch_pos(t, gx, py, px);
-    const float ts = powf(10000.0f, -2.0f / 36);
+    const float ts = powf(10000.0f, -2.0f / PAIRS);
     float th = (float) py;
-    for (int j = 0; j < 36; ++j) {
-        if (j == 18) th = (float) px;
+    for (int j = 0; j < PAIRS; ++j) {
+        if (j == HALF) th = (float) px;
         float s, c;
         sincosf(th, &s, &c);
-        tab[((size_t) t * 36 + j) * 2] = c;
-        tab[((size_t) t * 36 + j) * 2 + 1] = s;
+        tab[((size_t) t * PAIRS + j) * 2] = c;
+        tab[((size_t) t * PAIRS + j) * 2 + 1] = s;
         th *= ts;
     }
 }
@@ -96,22 +101,24 @@ __global__ void layernorm_k(float* x, const float* w, const float* b, __nv_bfloa
     }
 }
 
-// one block a token: the 16 x 2 x 36 rotary pairs of q and k, then v
+// one block a token: the 16 x 2 x HD / 2 rotary pairs of q and k, then v (a tower of width EW, heads of HD padded to HDP)
+template <int EW, int HD, int HDP>
 __global__ void qkv_epilogue_k(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n) {
+    constexpr int P = HD / 2;
     const int t = blockIdx.x;
-    const float* r = g + (size_t) t * 3 * E;
-    for (int i = threadIdx.x; i < 2 * H * 36; i += blockDim.x) {
-        const int part = i / (H * 36), rem = i % (H * 36), hd = rem / 36, j = rem % 36;
-        const int base = part * E + hd * D;
-        const float a = r[base + j] + bias[base + j], b = r[base + j + 36] + bias[base + j + 36];
-        const float c = rope[((size_t) t * 36 + j) * 2], s = rope[((size_t) t * 36 + j) * 2 + 1];
-        __half* dst = (part == 0 ? q : k) + ((size_t) hd * n + t) * DP;
+    const float* r = g + (size_t) t * 3 * EW;
+    for (int i = threadIdx.x; i < 2 * H * P; i += blockDim.x) {
+        const int part = i / (H * P), rem = i % (H * P), hd = rem / P, j = rem % P;
+        const int base = part * EW + hd * HD;
+        const float a = r[base + j] + bias[base + j], b = r[base + j + P] + bias[base + j + P];
+        const float c = rope[((size_t) t * P + j) * 2], s = rope[((size_t) t * P + j) * 2 + 1];
+        __half* dst = (part == 0 ? q : k) + ((size_t) hd * n + t) * HDP;
         dst[j] = __float2half_rn(a * c - b * s);
-        dst[j + 36] = __float2half_rn(a * s + b * c);
+        dst[j + P] = __float2half_rn(a * s + b * c);
     }
-    for (int i = threadIdx.x; i < H * D; i += blockDim.x) {
-        const int hd = i / D, d = i % D;
-        v[((size_t) hd * n + t) * DP + d] = __float2half_rn(r[2 * E + i] + bias[2 * E + i]);
+    for (int i = threadIdx.x; i < H * HD; i += blockDim.x) {
+        const int hd = i / HD, d = i % HD;
+        v[((size_t) hd * n + t) * HDP + d] = __float2half_rn(r[2 * EW + i] + bias[2 * EW + i]);
     }
 }
 
@@ -568,10 +575,14 @@ inline unsigned blocks(size_t total, int per) { return (unsigned) ((total + per 
 
 }  // namespace
 
-void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, cudaStream_t s) {
-    embed_finish_k<<<n, 128, 0, s>>>(x, bias, pos_table, gx, gy);
+void launch_embed_finish(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, int width, cudaStream_t s) {
+    if (width == 1024) embed_finish_k<1024><<<n, 128, 0, s>>>(x, bias, pos_table, gx, gy);
+    else embed_finish_k<E><<<n, 128, 0, s>>>(x, bias, pos_table, gx, gy);
 }
-void launch_rope_table(float* tab, int n, int gx, cudaStream_t s) { rope_table_k<<<blocks(n, 128), 128, 0, s>>>(tab, n, gx); }
+void launch_rope_table(float* tab, int n, int gx, int head_dim, cudaStream_t s) {
+    if (head_dim == 64) rope_table_k<64><<<blocks(n, 128), 128, 0, s>>>(tab, n, gx);
+    else rope_table_k<D><<<blocks(n, 128), 128, 0, s>>>(tab, n, gx);
+}
 void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloat16* y, int n, int cols, float eps,
                       cudaStream_t s) {
     float* xm = const_cast<float*>(x);   // read only: the in-place form is the other instance
@@ -579,8 +590,9 @@ void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloa
     else layernorm_k<E, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
 }
 void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
-                         cudaStream_t s) {
-    qkv_epilogue_k<<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
+                         int width, cudaStream_t s) {
+    if (width == 1024) qkv_epilogue_k<1024, 64, 64><<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
+    else qkv_epilogue_k<E, D, DP><<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
 }
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
                       int head_dim, float scale_log2, cudaStream_t s) {

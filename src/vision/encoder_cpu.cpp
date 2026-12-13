@@ -117,7 +117,10 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
         mp_ = &mp;
         return true;
     }
-    if (h.embd != 1152 || h.heads != 16 || h.patch != 16 || h.ffn != 4304 || h.merge != 2 || h.layers < 1 || h.proj <= 0) {
+    // the Qwen3-VL tower: 1152 wide (16 heads of 72, MLP 4304), or Qwen3.5-4B's 1024 wide (16 heads of 64, MLP 4096)
+    const bool narrow = h.embd == 1024 && h.ffn == 4096 && mp.projector() != "hy_v4_flash";
+    if ((!narrow && (h.embd != 1152 || h.ffn != 4304)) || h.heads != 16 || h.patch != 16 || h.merge != 2 || h.layers < 1 ||
+        h.proj <= 0) {
         err = "unexpected projector hyper-parameters";
         return false;
     }
@@ -265,18 +268,20 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
     }
     if (tap) tap("embed", x.data(), x.size());
 
-    // rotation tables per patch: 36 cos/sin pairs, rows in merge order
-    std::vector<float> rc(hy4_ ? 0 : (size_t) n * 36), rs(hy4_ ? 0 : (size_t) n * 36);
+    // rotation tables per patch: D / 2 cos/sin pairs (36 for heads of 72, 32 for heads of 64), the first half turning with
+    // the patch row and the rest with its column; rows in merge order
+    const int RP = D / 2;
+    std::vector<float> rc(hy4_ ? 0 : (size_t) n * RP), rs(hy4_ ? 0 : (size_t) n * RP);
     if (!hy4_) {
-        const float ts = powf(10000.0f, -2.0f / 36);
+        const float ts = powf(10000.0f, -2.0f / RP);
         for (int t = 0; t < n; ++t) {
             const int g = t / 4, r = t % 4;
             const int py = (g / (gx / 2)) * 2 + r / 2, px = (g % (gx / 2)) * 2 + r % 2;
             float th = (float) py;
-            for (int j = 0; j < 36; ++j) {
-                if (j == 18) th = (float) px;
-                rc[(size_t) t * 36 + j] = cosf(th);
-                rs[(size_t) t * 36 + j] = sinf(th);
+            for (int j = 0; j < RP; ++j) {
+                if (j == RP / 2) th = (float) px;
+                rc[(size_t) t * RP + j] = cosf(th);
+                rs[(size_t) t * RP + j] = sinf(th);
                 th *= ts;
             }
         }
@@ -293,11 +298,11 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
                 for (int part = 0; !hy4_ && part < 2; ++part)
                     for (int hd = 0; hd < H; ++hd) {
                         float* v = r + part * E + hd * D;
-                        for (int j = 0; j < 36; ++j) {
-                            const float c = rc[(size_t) t * 36 + j], s = rs[(size_t) t * 36 + j];
-                            const float a = v[j], b = v[j + 36];
+                        for (int j = 0; j < RP; ++j) {
+                            const float c = rc[(size_t) t * RP + j], s = rs[(size_t) t * RP + j];
+                            const float a = v[j], b = v[j + RP];
                             v[j] = a * c - b * s;
-                            v[j + 36] = a * s + b * c;
+                            v[j + RP] = a * s + b * c;
                         }
                     }
             }

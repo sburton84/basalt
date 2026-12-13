@@ -38,6 +38,23 @@ python3 tools/convert/convert.py --checkpoint nvidia --drafter dflash2 --out Qwe
   `<name>.scale`; its GDN and attention projections are FP8 and keep their E4M3 codes as `F8_E4M3` with each matrix's FP32
   `weight_scale` as `<name>.scale`. Everything else as above.
 
+## Smaller dense Qwen3.5 checkpoints (BF16)
+
+A BF16 checkpoint of a smaller dense Qwen3.5 model (Qwen3.5-4B: width 2560, 32 GDN value heads, the head tied to the
+token embedding) converts with `--mlp-nvfp4`: the MLP projections are rounded once to `NVFP4_PLANES` (per 16 values the
+UE4M3 scale of least squared error), the attention and GDN projections become Q8_0, and with no `lm_head` the output head
+is made from the embedding's rows (FP8 E4M3 rows, or NVFP4 with `--head nvfp4`). A next-token block in a file beside the
+shards (llm-compressor's `model-auxiliary.safetensors`) is read as the MTP layer.
+
+```sh
+hf download darrellbest/Qwen3.5-4B-Heretic --local-dir q4b
+python3 tools/convert/convert.py --checkpoint q4b --mlp-nvfp4 --out Qwen3.5-4B-Heretic-NVFP4.basalt --name "Qwen3.5-4B Heretic NVFP4"
+```
+
+The tokenizer must carry Qwen3.5's own pre-tokenizer split; a checkpoint re-saved with another one is refused
+(`the pre-tokenizer is not the qwen35 split`), and Qwen/Qwen3.5-4B's `tokenizer.json` and `tokenizer_config.json` can be
+copied over it (the vocabulary and merges are the same). The 4B pack is 5.05 GiB, 1.2 GiB of it the BF16 token embedding.
+
 ## UBTree drafter
 
 `--drafter` also accepts [inclusionAI/Qwen3.8-27B-UBTree](https://huggingface.co/inclusionAI/Qwen3.8-27B-UBTree):

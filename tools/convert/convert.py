@@ -88,7 +88,9 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
   --head fp8|nvfp4   a BF16 head as FP8 E4M3 rows with an FP32 scale per row (amax / 448, the default) or rounded once
                      to NVFP4 (UE4M3 scale of least squared error per 16 values); a head already NVFP4 is kept
   --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
-                     NVFP4 planes, the attention's FP8 (a dense model too large for its card in FP8)
+                     NVFP4 planes, the attention's FP8 (a dense model too large for its card in FP8); with a BF16 dense
+                     qwen35 checkpoint (Qwen3.5-4B / 9B): its BF16 MLP projections rounded once to NVFP4 planes (least
+                     squared error per 16 values), the attention and GDN projections Q8_0
 
 From an Inkling 2 checkpoint (no --sections-from; tools/convert/checkpoint_inkling2.py)
   --checkpoint DIR   Thinking Machines' Inkling 2 checkpoint (NVFP4 / MXFP8 experts, BF16 dense projections and vision
@@ -681,7 +683,8 @@ def main():
                     help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
                          "(default) or to NVFP4")
     ap.add_argument("--mlp-nvfp4", action="store_true",
-                    help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
+                    help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8); "
+                         "with a BF16 dense qwen35 --checkpoint: its BF16 MLP projections rounded once to NVFP4")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
@@ -700,7 +703,7 @@ def main():
     if a.chat_template and not a.exl3:
         ap.error("--chat-template goes with --exl3; a --checkpoint pack takes the checkpoint's own chat_template.jinja")
     if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
-        ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
+        ap.error("--mlp-nvfp4 goes with a gemma4 or dense qwen35 --checkpoint")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a --checkpoint (gemma4 or Qwen4 MoE) and no --sections-from, or with --splice and a qwen4exp --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
@@ -849,8 +852,8 @@ def main():
             ap.error(f"missing input: {a.checkpoint}")
         if a.experts_mxfp8 and not qwen4 and checkpoint_model_type(Path(a.checkpoint)) != "gemma4":
             ap.error("--experts-mxfp8 goes with a gemma4 or Qwen4 MoE checkpoint")
-        if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified"):
-            ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
+        if a.mlp_nvfp4 and checkpoint_model_type(Path(a.checkpoint)) not in ("gemma4", "gemma4_unified", "qwen3_5"):
+            ap.error("--mlp-nvfp4 goes with a gemma4 or dense qwen35 --checkpoint")
         if checkpoint_model_type(Path(a.checkpoint)) in ("gemma4", "gemma4_unified"):
             if a.head:
                 ap.error("--head goes with a qwen35 checkpoint")

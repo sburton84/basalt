@@ -116,8 +116,10 @@ class Plan:
     DENSE = True                        # a dense FFN: the checkpoint has no experts
 
     def keys(self, ck: C.Checkpoint):
-        """The checkpoint tensors this plan maps, in order."""
-        return ck.order
+        """The checkpoint tensors this plan maps, in order; a next-token block kept in a file beside the shards (as
+        llm-compressor's exports put it, model-auxiliary.safetensors) after the shards' tensors."""
+        seen = set(ck.order)
+        return list(ck.order) + [k for k in ck.t if k.startswith("mtp.") and k not in seen]
 
     def make_kv(self, name: str | None) -> dict:
         return model_kv(self.ck, name)
@@ -126,7 +128,7 @@ class Plan:
         """Sections beyond `gguf` (the dense pack has none); the `meta` entries describing them."""
         return {}
 
-    def __init__(self, ck: C.Checkpoint, head: str | None = None):
+    def __init__(self, ck: C.Checkpoint, head: str | None = None, mlp: str | None = None):
         tc = ck.text
         self.ck = ck
         if tc.get("model_type") != self.TEXT_TYPE:
@@ -134,6 +136,9 @@ class Plan:
         for k in ("num_experts", "hc_count") if self.DENSE else ("hc_count",):
             if k in tc:
                 raise S.ConvertError(f"config.json: {k} is not a dense qwen3_5 field")
+        if self.DENSE and int(tc["linear_num_value_heads"]) in (32, 48):
+            # the dense family's GDN value heads: 48 on Qwen3.8-27B, 32 on Qwen3.5-4B / 9B (the engine runs both)
+            self.V_HEADS = int(tc["linear_num_value_heads"])
         if int(tc["linear_num_key_heads"]) != S.GDN_K_HEADS or int(tc["linear_num_value_heads"]) != self.V_HEADS \
                 or int(tc["linear_key_head_dim"]) != S.GDN_HEAD or int(tc["linear_value_head_dim"]) != S.GDN_HEAD:
             raise S.ConvertError("the GDN head geometry differs from the GGUF head order this converter knows")
@@ -167,14 +172,19 @@ class Plan:
                 form = "Q8"           # the drafter's MLP is BF16 in the checkpoint
             if form == "Q8" and dt == "F8_E4M3":
                 form = "F8"           # FP8 projections keep their codes and scale
+            if form == "FP4" and dt == "F8_E4M3" and not mm:
+                form = "F8"           # MLPs a mixed-precision checkpoint kept in FP8 (local patch)
             if form == "Q8" and packed and not mm:
                 form = "FP4"          # NVFP4 projections keep their codes and scales
             if gname == "output.weight" and form == "FP4" and dt == "BF16":
                 form = "FP4Q" if head == "nvfp4" else "F8Q"   # a BF16 head: rounded once to FP8 rows or NVFP4
             elif gname == "output.weight" and head == "fp8":
                 raise S.ConvertError(f"--head fp8 rounds a BF16 head; {k} is {dt}")
+            if form == "FP4" and dt == "BF16" and mlp == "nvfp4":
+                form = "FP4Q"         # a BF16 MLP projection (--mlp-nvfp4): rounded once to NVFP4, as a BF16 head is
             if form == "FP4" and not packed:
-                raise S.ConvertError(f"{k} is {dt}; NVFP4 codes are U8")
+                hint = " (--mlp-nvfp4 rounds BF16 MLP projections to NVFP4)" if dt == "BF16" else ""
+                raise S.ConvertError(f"{k} is {dt}; NVFP4 codes are U8{hint}")
             cols = shape[1] * 2 if packed and len(shape) == 2 else shape[-1]
             if form in ("FP4", "FP4Q") and (shape[0] % 128 or cols % 64):
                 raise S.ConvertError(f"{k}: NVFP4 planes need rows in 128s and 64-value groups, not {shape}")
@@ -192,7 +202,8 @@ class Plan:
                 raise S.ConvertError(f"{k} is {dt}; projections are read from FP8 or BF16")
             if form == "BF16" and packed and len(shape) != 2:
                 raise S.ConvertError(f"{k}: NVFP4 codes of shape {shape}")
-            if form in ("F32", "BF16") and dt != "BF16" and not (form == "BF16" and packed):
+            if form in ("F32", "BF16") and dt != "BF16" and not (form == "BF16" and packed) \
+                    and not (form == "F32" and dt == "F32"):    # F32 stays F32 (Qwen3.5-4B keeps A_log, norms in F32)
                 raise S.ConvertError(f"{k} is {dt}, expected BF16")
             if gname in self.tensors:
                 raise S.ConvertError(f"two checkpoint tensors map to {gname}")
@@ -218,7 +229,29 @@ class Plan:
                 self.scales[gname] = (k[:-len(".weight")] + ".weight_scale", False)
         if unknown:
             raise S.ConvertError("checkpoint tensors with no GGUF counterpart: " + ", ".join(unknown[:8]))
+        if "output.weight" not in self.tensors and (tc.get("tie_word_embeddings") or ck.config.get("tie_word_embeddings")):
+            self._tied_head(ck, head)
         self._check_complete(tc)
+
+    def _tied_head(self, ck: C.Checkpoint, head: str | None):
+        """A head tied to the token embedding (Qwen3.5-4B and smaller have no lm_head): `output.weight` made from the
+        embedding's BF16 rows, rounded once as a BF16 lm_head is (FP8 rows, or NVFP4 with --head nvfp4)."""
+        k = "model.language_model.embed_tokens.weight"
+        if k not in ck.t:
+            raise S.ConvertError("config.json ties the head to the embedding, but the checkpoint has no " + k)
+        path, off, dt, shape, _ = ck.t[k]
+        if dt != "BF16" or len(shape) != 2:
+            raise S.ConvertError(f"{k} is {dt} {list(shape)}; a tied head is read from a BF16 embedding")
+        form = "FP4Q" if head == "nvfp4" else "F8Q"
+        if form == "FP4Q" and (shape[0] % 128 or shape[1] % 64):
+            raise S.ConvertError(f"{k}: NVFP4 planes need rows in 128s and 64-value groups, not {shape}")
+        if form == "F8Q" and shape[1] % 256:
+            raise S.ConvertError(f"{k}: F8_E4M3 rows of {shape[1]} values (the kernels read multiples of 256)")
+        self.tensors["output.weight"] = Tensor("output.weight", form, k, "id", list(reversed(shape)))
+        if form == "FP4Q":
+            self.amax["output.weight"] = _bf16_amax(path, off, shape)
+        else:
+            self.row_scale["output.weight"] = f8q_row_scales(_bf16_row_amax(path, off, shape))
 
     def _check_complete(self, tc):
         n_layers, kinds = int(tc["num_hidden_layers"]), tc["layer_types"]
@@ -262,6 +295,13 @@ class Plan:
             if not np.isfinite(S._bf16_to_f32(out)).all():
                 raise S.ConvertError(f"{name} has a non-finite value")
             return out.tobytes()
+        if t.type_name == "BF16" and not t.packed and t.how == "id" and self.ck.t[t.src][2] == "BF16":
+            # BF16 kept as BF16: the stored bytes, without a float32 copy (the token embedding is 1.2-2.5 GB)
+            u = self.ck.raw(t.src).view("<u2")
+            step = 1 << 26
+            if any(((u[i:i + step] & 0x7F80) == 0x7F80).any() for i in range(0, u.size, step)):
+                raise S.ConvertError(f"{name} has a non-finite value")
+            return u.tobytes()
         x = self.values(name)
         if not np.isfinite(x).all():
             raise S.ConvertError(f"{name} has a non-finite value")
@@ -821,7 +861,9 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
         die(f"{out} exists (use --force to overwrite)")
     try:
         ck = C.Checkpoint(a.checkpoint)
-        plan = plan_cls(ck, getattr(a, "head", None))
+        if getattr(a, "mlp_nvfp4", False) and not plan_cls.DENSE:
+            raise S.ConvertError("--mlp-nvfp4 goes with a dense qwen35 checkpoint")
+        plan = plan_cls(ck, getattr(a, "head", None), **({"mlp": "nvfp4"} if getattr(a, "mlp_nvfp4", False) else {}))
         bm = C.front_matter(ck.dir / "README.md").get("base_model")
         base = (bm if isinstance(bm, str) else bm[0]) if bm else "Qwen3.5"
         name = a.name or base.split("/")[-1] + " NVFP4"

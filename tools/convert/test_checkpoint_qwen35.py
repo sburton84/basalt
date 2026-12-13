@@ -682,7 +682,10 @@ class Qwen35RefusalTest(unittest.TestCase):
 
     def test_other_gdn_geometry(self):
         with self.assertRaisesRegex(S.ConvertError, "GDN head geometry"):
-            self.plan(edit=lambda c: c["text_config"].update(linear_num_value_heads=32))
+            self.plan(edit=lambda c: c["text_config"].update(linear_num_value_heads=24))
+
+    def test_32_value_heads(self):   # Qwen3.5-4B / 9B
+        self.assertEqual(self.plan(edit=lambda c: c["text_config"].update(linear_num_value_heads=32)).V_HEADS, 32)
 
     def test_wrong_model_type(self):
         with self.assertRaisesRegex(S.ConvertError, "qwen3_5_text"):
@@ -887,6 +890,62 @@ class UBTreeDrafterTest(unittest.TestCase):
             write_safetensors(draft / "model.safetensors", tensors)
             with self.assertRaisesRegex(S.ConvertError, "missing UBTree tensor"):
                 Q.Drafter(draft, ck)
+
+
+class Qwen35SmallTest(unittest.TestCase):
+    """A Qwen3.5-4B-shaped BF16 checkpoint: the head tied to the embedding (no lm_head), BF16 MLPs (--mlp-nvfp4),
+    A_log in F32 and the next-token block in a file of its own (llm-compressor's model-auxiliary.safetensors)."""
+
+    def plan(self, mlp="nvfp4", head=None, tie=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            fx = Fixture(d)
+            for k in [k for k in fx.tens if k.startswith("lm_head.")]:
+                del fx.tens[k]
+            for l in (0, 1):
+                for n, rows, cols in (("gate_proj", FF, H), ("up_proj", FF, H), ("down_proj", H, FF)):
+                    base = f"model.language_model.layers.{l}.mlp.{n}"
+                    for k in [k for k in fx.tens if k.startswith(base + ".")]:
+                        del fx.tens[k]
+                    fx.bf(base + ".weight", (rows, cols))
+            fx.tens["model.language_model.layers.0.linear_attn.A_log"] = ("F32", (48,), np.linspace(-1, 1, 48, dtype="<f4").tobytes())
+            (d / "model-00001-of-00001.safetensors").unlink()
+            write_safetensors(d / "model-00001-of-00001.safetensors", {k: v for k, v in fx.tens.items() if not k.startswith("mtp.")})
+            write_safetensors(d / "model-auxiliary.safetensors", {k: v for k, v in fx.tens.items() if k.startswith("mtp.")})
+            cfg = json.loads((d / "config.json").read_text())
+            if tie:
+                cfg["tie_word_embeddings"] = cfg["text_config"]["tie_word_embeddings"] = True
+            (d / "config.json").write_text(json.dumps(cfg))
+            plan = Q.Plan(C.Checkpoint(d), head, mlp=mlp)
+            embd = plan.float_bytes("token_embd.weight")
+            return plan, fx, embd
+
+    def test_plans(self):
+        plan, fx, embd = self.plan()
+        t = plan.tensors
+        self.assertEqual((t["output.weight"].form, t["output.weight"].src), ("F8Q", "model.language_model.embed_tokens.weight"))
+        self.assertEqual(t["output.weight"].ne, [H, VOCAB])
+        self.assertIn("output.weight", plan.row_scale)
+        for l in (0, 1):
+            self.assertEqual(t[f"blk.{l}.ffn_gate.weight"].form, "FP4Q")
+            self.assertIn(f"blk.{l}.ffn_down.weight", plan.amax)
+        self.assertEqual(t["mtp.ffn_gate.weight"].form, "Q8")      # the drafter's MLP stays Q8_0
+        self.assertIn("mtp.fc.weight", t)
+        self.assertEqual(t["blk.0.ssm_a"].type_name, "F32")
+        self.assertEqual(embd, fx.tens["model.language_model.embed_tokens.weight"][2])   # BF16 bytes as stored
+
+    def test_tied_head_nvfp4(self):
+        plan = self.plan(head="nvfp4")[0]
+        self.assertEqual(plan.tensors["output.weight"].form, "FP4Q")
+        self.assertIn("output.weight", plan.amax)
+
+    def test_bf16_mlp_needs_the_flag(self):
+        with self.assertRaisesRegex(S.ConvertError, "--mlp-nvfp4"):
+            self.plan(mlp=None)
+
+    def test_untied_without_head(self):
+        with self.assertRaisesRegex(S.ConvertError, "output.weight"):
+            self.plan(tie=False)
 
 
 if __name__ == "__main__":
